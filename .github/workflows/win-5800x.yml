@@ -1,0 +1,74 @@
+name: 5800x Windows build
+
+# Personal build of the layer for a Ryzen 7 5800X (branch perf/5800x).
+# Builds vodka.exe the way scripts/build-release.ps1 does (same target,
+# same -C target-cpu, same embedded build id) and uploads the executable
+# with the compiled shader replacements; the launcher is left as released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Name for the build (suffix of the artifact)'
+        required: false
+        default: 'build'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-5800x
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: powershell
+    env:
+      RUSTFLAGS: '-C target-cpu=x86-64-v3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-
+
+      - name: Toolchain
+        run: |
+          rustup show
+          cargo --version
+          rustc --version
+
+      - name: Build vodka.exe
+        run: |
+          $sha = '${{ github.sha }}'.Substring(0, 12)
+          $env:VODKA_BUILD_ID = "VODKA-BUILD-ID:$sha-5800x-$([DateTime]::UtcNow.ToString('yyyyMMddHHmmss'));"
+          Write-Host "build id: $env:VODKA_BUILD_ID"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+
+      - name: Package
+        run: |
+          $out = 'vodka-5800x-${{ github.event.inputs.tag || 'build' }}'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/vodka.exe $out/
+          Copy-Item -Recurse target/shader-replace $out/shader-replace
+          (Get-FileHash $out/vodka.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii $out/vodka.exe.sha256
+          Compress-Archive -Path "$out/*" -DestinationPath "$out.zip"
+          Get-ChildItem $out.zip | Select-Object Name, Length
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-5800x-${{ github.event.inputs.tag || 'build' }}
+          path: vodka-5800x-${{ github.event.inputs.tag || 'build' }}.zip
+          if-no-files-found: error
