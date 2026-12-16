@@ -39,7 +39,11 @@
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//!   whose cores are all alike to the process binds nothing unless it has
+//!   SMT: on a host of one uniform core type with two hardware threads
+//!   each, the title and the frame threads take whole cores (one core in
+//!   eight is left for the background workers, as the console leaves one
+//!   of the eight to the system); `LARP_SMT=0` binds nothing there too.
 //! - `primary`: like `fast`, with one allowed hardware thread per selected core.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
@@ -261,7 +265,7 @@ fn mode() -> Mode {
             Ok("primary") => Mode::Primary,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
+            Ok("smt") | Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
                 tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, title or free)");
                 Mode::Fast
@@ -295,6 +299,54 @@ fn spare_cores(allowed: u64, fast: u64) -> u64 {
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
+/// Whether the title's cores were picked whole-core because the host is one
+/// uniform SMT type ([`smt_masks`]); then the background mask may be as
+/// small as one core, and its workers get a lower priority as well.
+static SMT_PLACEMENT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the whole-core fallback is wanted (`LARP_SMT=0` turns it off).
+fn smt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SMT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
+}
+
+/// The uniform-host fallback: the host describes every core of one class
+/// with hardware threads of its own (SMT), so the console's arrangement can
+/// be given as it is: the title and the layer's frame threads get whole
+/// cores, each with both of its hardware threads (as the console's seven),
+/// and one core in eight is left for the compiles, the decompressions and
+/// the writers. `None` where there is no SMT, too few cores, or the process
+/// was started on part of them.
+fn smt_masks(allowed: u64) -> Option<(u64, u64)> {
+    let mut cores: Vec<u64> = classed_cores()
+        .ok()?
+        .into_iter()
+        .map(|(_, mask)| mask & allowed)
+        .filter(|mask| *mask != 0)
+        .collect();
+    cores.sort_by_key(|mask| mask.trailing_zeros());
+    cores.dedup();
+    let count = cores.len();
+    // (Only where every core of the host is inside the process's mask and
+    // has at least two hardware threads of its own.)
+    let all: u64 = cores.iter().fold(0, |all, mask| all | mask);
+    if count < 6 || all != allowed || cores.iter().any(|mask| mask.count_ones() < 2) {
+        return None;
+    }
+    let reserve = (count / 8).max(1);
+    let title: u64 = cores[..count - reserve].iter().fold(0, |all, mask| all | mask);
+    let rest = allowed & !title;
+    if title.count_ones() < 8 || rest.count_ones() < 2 {
+        return None;
+    }
+    Some((title, rest))
+}
+
 fn background_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -310,7 +362,9 @@ fn background_ecores_mask() -> Option<usize> {
         return None;
     }
     let bg = BACKGROUND_MASK.load(Relaxed);
-    if bg.count_ones() >= 4 {
+    // (Whole-core placement leaves one core, two hardware threads, behind.)
+    let least = if SMT_PLACEMENT.load(Relaxed) == 1 { 2 } else { 4 };
+    if bg.count_ones() >= least {
         Some(bg as usize)
     } else {
         None
@@ -339,6 +393,13 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
         return;
     }
     OLD.set(if ecores_only { old } else { 0 });
+    // (Whole-core placement: one core for all the background work, so its
+    // threads also step below the title's in priority; the same threads
+    // come back here when the bulk load ends.)
+    if SMT_PLACEMENT.load(Relaxed) == 1 {
+        let priority = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+        priority(current_thread(), if ecores_only { -1 } else { 0 });
+    }
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
@@ -422,6 +483,23 @@ fn chosen() -> Placement {
     }
     let physical = selected.physical;
     let Some(wanted) = selected.bound else {
+        // One class of cores everywhere: on a host with SMT the console's
+        // arrangement can still be given whole-core. (`LARP_SMT=0` keeps
+        // the old behaviour of binding nothing.)
+        if smt_enabled() {
+            if let Some((title, rest)) = smt_masks(allowed as u64) {
+                SMT_PLACEMENT.store(1, Relaxed);
+                BACKGROUND_MASK.store(rest, Relaxed);
+                let whole = (title.count_ones() / 2).max(1) as usize;
+                larp_gpu::list::set_stream_topology(whole, background_ecores_count());
+                tracing::info!(
+                    bound = listed(title),
+                    background = listed(rest),
+                    "thread placement: the host's cores are all alike; the title takes whole cores, the background workers the last one (LARP_SMT=0 turns this off)"
+                );
+                return Placement { bound: Some(title as usize), primary: None, physical: whole };
+            }
+        }
         larp_gpu::list::set_stream_topology(physical, 0);
         tracing::info!(
             processors = listed(allowed as u64),
